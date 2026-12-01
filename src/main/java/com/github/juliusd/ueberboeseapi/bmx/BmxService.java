@@ -2,11 +2,14 @@ package com.github.juliusd.ueberboeseapi.bmx;
 
 import static tools.jackson.databind.json.JsonMapper.builder;
 
+import com.github.juliusd.ueberboeseapi.bmx.report.RadioReportEvent;
+import com.github.juliusd.ueberboeseapi.bmx.report.RadioReportStorageService;
 import com.github.juliusd.ueberboeseapi.generated.dtos.BmxAudioApiDto;
 import com.github.juliusd.ueberboeseapi.generated.dtos.BmxLinkApiDto;
 import com.github.juliusd.ueberboeseapi.generated.dtos.BmxLinkWithClientApiDto;
 import com.github.juliusd.ueberboeseapi.generated.dtos.BmxLinksApiDto;
 import com.github.juliusd.ueberboeseapi.generated.dtos.BmxPlaybackResponseApiDto;
+import com.github.juliusd.ueberboeseapi.generated.dtos.BmxReportRequestApiDto;
 import com.github.juliusd.ueberboeseapi.generated.dtos.BmxReportResponseApiDto;
 import com.github.juliusd.ueberboeseapi.generated.dtos.BmxServiceApiDto;
 import com.github.juliusd.ueberboeseapi.generated.dtos.BmxServiceAssetsApiDto;
@@ -18,11 +21,16 @@ import com.github.juliusd.ueberboeseapi.generated.dtos.BmxServicesResponseApiDto
 import com.github.juliusd.ueberboeseapi.generated.dtos.BmxStreamApiDto;
 import com.github.juliusd.ueberboeseapi.generated.dtos.BmxTokenResponseApiDto;
 import java.nio.charset.StandardCharsets;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.NonNull;
@@ -36,17 +44,24 @@ import tools.jackson.databind.json.JsonMapper;
 public class BmxService {
 
   private final TuneInClient tuneInClient;
-  private final UeberboeseApiUrlProperties urlProperties;
+  private final RadioReportStorageService radioReportStorageService;
+
+  private static final DateTimeFormatter REPORT_TS_FORMATTER =
+      new DateTimeFormatterBuilder()
+          .append(DateTimeFormatter.ISO_LOCAL_DATE_TIME)
+          .appendOffset("+HHmm", "+0000")
+          .toFormatter();
 
   private final JsonMapper jsonMapper = builder().findAndAddModules().build();
 
   /**
    * Creates and returns the BMX services registry.
    *
+   * @param baseUrl the base URL of this server as seen by the client (e.g. http://192.168.1.1:8080)
    * @return BMX services response with all service definitions
    */
-  public BmxServicesResponseApiDto getBmxServices() {
-    log.info("Building BMX services registry");
+  public BmxServicesResponseApiDto getBmxServices(String baseUrl) {
+    log.debug("Building BMX services registry");
 
     // Create top-level links
     BmxLinksApiDto topLinks = new BmxLinksApiDto();
@@ -56,10 +71,10 @@ public class BmxService {
     // Create services list
     List<BmxServiceApiDto> services =
         List.of(
-            createTuneInService(),
-            createLocalInternetRadioService(),
-            createSiriusXmService(),
-            createRadioplayerService());
+            createTuneInService(baseUrl),
+            createLocalInternetRadioService(baseUrl),
+            createSiriusXmService(baseUrl),
+            createRadioplayerService(baseUrl));
 
     // Build response
     BmxServicesResponseApiDto response = new BmxServicesResponseApiDto();
@@ -76,7 +91,7 @@ public class BmxService {
    * @return BMX services availability response
    */
   public BmxServicesAvailabilityResponseApiDto getBmxServicesAvailability() {
-    log.info("Building BMX services availability");
+    log.debug("Building BMX services availability");
 
     var services =
         List.of(
@@ -107,9 +122,9 @@ public class BmxService {
   }
 
   /** Creates the TuneIn service definition. */
-  private BmxServiceApiDto createTuneInService() {
+  private BmxServiceApiDto createTuneInService(String baseUrl) {
     BmxServiceIdApiDto id = new BmxServiceIdApiDto("TUNEIN", 25);
-    BmxServiceAssetsApiDto assets = extractTuneInAssets();
+    BmxServiceAssetsApiDto assets = extractTuneInAssets(baseUrl);
     Map<String, Object> authModel = createAuthModel();
 
     BmxLinksApiDto serviceLinks = new BmxLinksApiDto();
@@ -121,7 +136,7 @@ public class BmxService {
         new BmxServiceApiDto(
             assets,
             authModel,
-            urlProperties.baseUrl() + "/bmx/tunein",
+            baseUrl + "/bmx/tunein",
             id,
             List.of(
                 BmxServiceApiDto.StreamTypesEnum.LIVE_RADIO,
@@ -141,8 +156,8 @@ public class BmxService {
     return authModel;
   }
 
-  private @NonNull BmxServiceAssetsApiDto extractTuneInAssets() {
-    var icons = createRadioIconsApiDto();
+  private @NonNull BmxServiceAssetsApiDto extractTuneInAssets(String baseUrl) {
+    var icons = createRadioIconsApiDto(baseUrl);
 
     return new BmxServiceAssetsApiDto(
         "#000000",
@@ -151,22 +166,22 @@ public class BmxService {
         "TuneIn");
   }
 
-  private @NonNull BmxServiceIconsApiDto createRadioIconsApiDto() {
+  private @NonNull BmxServiceIconsApiDto createRadioIconsApiDto(String baseUrl) {
     var icons =
         new BmxServiceIconsApiDto(
-            getMonochromeSvgUrl(),
-            getMonochromePngUrl(),
-            getMonochromeSvgUrl(),
-            getMonochromeSvgUrl());
-    icons.setDefaultAlbumArt(getMonochromePngUrl());
+            getMonochromeSvgUrl(baseUrl),
+            getMonochromePngUrl(baseUrl),
+            getMonochromeSvgUrl(baseUrl),
+            getMonochromeSvgUrl(baseUrl));
+    icons.setDefaultAlbumArt(getMonochromePngUrl(baseUrl));
     return icons;
   }
 
   /** Creates the Local Internet Radio (Custom Stations) service definition. */
-  private BmxServiceApiDto createLocalInternetRadioService() {
+  private BmxServiceApiDto createLocalInternetRadioService(String baseUrl) {
     BmxServiceIdApiDto id = new BmxServiceIdApiDto("LOCAL_INTERNET_RADIO", 11);
 
-    var icons = createRadioIconsApiDto();
+    var icons = createRadioIconsApiDto(baseUrl);
 
     BmxServiceAssetsApiDto assets =
         new BmxServiceAssetsApiDto(
@@ -182,7 +197,7 @@ public class BmxService {
         new BmxServiceApiDto(
             assets,
             authModel,
-            urlProperties.baseUrl() + "/core02/svc-bmx-adapter-orion/prod/orion",
+            baseUrl + "/core02/svc-bmx-adapter-orion/prod/orion",
             id,
             List.of(BmxServiceApiDto.StreamTypesEnum.LIVE_RADIO));
     service.setLinks(serviceLinks);
@@ -192,10 +207,10 @@ public class BmxService {
   }
 
   /** Creates the SiriusXM service definition. */
-  private BmxServiceApiDto createSiriusXmService() {
+  private BmxServiceApiDto createSiriusXmService(String baseUrl) {
     BmxServiceIdApiDto id = new BmxServiceIdApiDto("SIRIUSXM_EVEREST", 38);
 
-    BmxServiceAssetsApiDto assets = createSiriusAssets();
+    BmxServiceAssetsApiDto assets = createSiriusAssets(baseUrl);
 
     Map<String, Object> authModel = new HashMap<>();
     authModel.put("loginPageProvider", "BOSE");
@@ -211,8 +226,7 @@ public class BmxService {
         new BmxServiceApiDto(
             assets,
             authModel,
-            urlProperties.baseUrl()
-                + "/core02/svc-bmx-adapter-siriusxm-everest-eco1/prod/live-adapter",
+            baseUrl + "/core02/svc-bmx-adapter-siriusxm-everest-eco1/prod/live-adapter",
             id,
             List.of(
                 BmxServiceApiDto.StreamTypesEnum.LIVE_RADIO,
@@ -225,8 +239,8 @@ public class BmxService {
     return service;
   }
 
-  private @NonNull BmxServiceAssetsApiDto createSiriusAssets() {
-    var icons = createRadioIconsApiDto();
+  private @NonNull BmxServiceAssetsApiDto createSiriusAssets(String baseUrl) {
+    var icons = createRadioIconsApiDto(baseUrl);
 
     BmxServiceAssetsApiDto assets =
         new BmxServiceAssetsApiDto(
@@ -241,10 +255,10 @@ public class BmxService {
   }
 
   /** Creates the Radioplayer service definition. */
-  private BmxServiceApiDto createRadioplayerService() {
+  private BmxServiceApiDto createRadioplayerService(String baseUrl) {
     BmxServiceIdApiDto id = new BmxServiceIdApiDto("RADIOPLAYER", 35);
 
-    BmxServiceAssetsApiDto assets = createRadioplayerAssets();
+    BmxServiceAssetsApiDto assets = createRadioplayerAssets(baseUrl);
 
     Map<String, Object> authModel = new HashMap<>();
     Map<String, Object> anonymousAccount = new HashMap<>();
@@ -257,8 +271,7 @@ public class BmxService {
     serviceLinks.setBmxNavigate(new BmxLinkApiDto("/navigate"));
     // Special token URL pattern for Radioplayer
     serviceLinks.setBmxToken(
-        new BmxLinkApiDto(
-            urlProperties.baseUrl() + "/soundtouch-msp-token-proxy/RADIOPLAYER/token"));
+        new BmxLinkApiDto(baseUrl + "/soundtouch-msp-token-proxy/RADIOPLAYER/token"));
     serviceLinks.setSelf(new BmxLinkApiDto("/"));
 
     BmxServiceApiDto service =
@@ -276,8 +289,8 @@ public class BmxService {
     return service;
   }
 
-  private @NonNull BmxServiceAssetsApiDto createRadioplayerAssets() {
-    var icons = createRadioIconsApiDto();
+  private @NonNull BmxServiceAssetsApiDto createRadioplayerAssets(String baseUrl) {
+    var icons = createRadioIconsApiDto(baseUrl);
 
     return new BmxServiceAssetsApiDto(
         "#cc0033",
@@ -286,12 +299,12 @@ public class BmxService {
         "Radioplayer");
   }
 
-  private @NonNull String getMonochromePngUrl() {
-    return urlProperties.baseUrl() + "/icons/radio-logo-monochrome-small.png";
+  private @NonNull String getMonochromePngUrl(String baseUrl) {
+    return baseUrl + "/icons/radio-logo-monochrome-small.png";
   }
 
-  private @NonNull String getMonochromeSvgUrl() {
-    return urlProperties.baseUrl() + "/icons/radio-logo-monochrome.svg";
+  private @NonNull String getMonochromeSvgUrl(String baseUrl) {
+    return baseUrl + "/icons/radio-logo-monochrome.svg";
   }
 
   /**
@@ -301,7 +314,7 @@ public class BmxService {
    * @return Playback response with stream URLs and metadata
    */
   public BmxPlaybackResponseApiDto getTuneInPlayback(String stationId) {
-    log.info("Getting TuneIn playback for stationId: {}", stationId);
+    log.debug("Getting TuneIn playback for stationId: {}", stationId);
 
     // Fetch metadata and stream URLs from TuneIn
     TuneInClient.StationMetadata metadata = tuneInClient.getStationMetadata(stationId);
@@ -325,9 +338,11 @@ public class BmxService {
     nowPlayingLink.setUseInternalClient(BmxLinkWithClientApiDto.UseInternalClientEnum.ALWAYS);
     links.setBmxNowplaying(nowPlayingLink);
 
-    // Generate IDs for reporting (these are placeholder values)
-    String streamId = "e3342";
+    String streamId = UUID.randomUUID().toString();
     String listenId = String.valueOf(System.currentTimeMillis());
+    radioReportStorageService.startSession(
+        listenId, stationId, metadata.getName(), metadata.getLogo(), OffsetDateTime.now());
+
     String reportingHref =
         String.format(
             "/v1/report?stream_id=%s&guide_id=%s&listen_id=%s&stream_type=liveRadio",
@@ -372,7 +387,7 @@ public class BmxService {
     response.setName(metadata.getName());
     response.setStreamType(BmxPlaybackResponseApiDto.StreamTypeEnum.LIVE_RADIO);
 
-    log.info("Built TuneIn playback response for station: {}", metadata.getName());
+    log.debug("Built TuneIn playback response for station: {}", metadata.getName());
     return response;
   }
 
@@ -383,7 +398,7 @@ public class BmxService {
    * @return Playback response for custom stream
    */
   public BmxPlaybackResponseApiDto getCustomStreamPlayback(String base64Data) {
-    log.info("Processing custom stream data");
+    log.debug("Processing custom stream data");
 
     try {
       // Decode base64
@@ -425,7 +440,7 @@ public class BmxService {
       response.setName(name != null ? name : "Custom Stream");
       response.setStreamType(BmxPlaybackResponseApiDto.StreamTypeEnum.LIVE_RADIO);
 
-      log.info("Built custom stream playback response for: {}", name);
+      log.debug("Built custom stream playback response for: {}", name);
       return response;
 
     } catch (Exception e) {
@@ -442,7 +457,7 @@ public class BmxService {
    * @return Token response with access token
    */
   public BmxTokenResponseApiDto refreshTuneInToken(String refreshToken) {
-    log.info("Refreshing TuneIn token");
+    log.debug("Refreshing TuneIn token");
 
     // Stub implementation - just return the refresh token as access token
     BmxTokenResponseApiDto response = new BmxTokenResponseApiDto();
@@ -451,8 +466,24 @@ public class BmxService {
     return response;
   }
 
-  public BmxReportResponseApiDto reportAnalytics() {
-    log.info("Received analytics report");
+  public BmxReportResponseApiDto reportAnalytics(String listenId, BmxReportRequestApiDto report) {
+    Objects.requireNonNull(report, "report must not be null");
+    log.debug(
+        "Received analytics report: listenId={}, timeStamp={}", listenId, report.getTimeStamp());
+    RadioReportEvent.EventType eventType =
+        report.getEventType() != null
+            ? RadioReportEvent.EventType.valueOf(report.getEventType().getValue())
+            : null;
+    var timeStamp = OffsetDateTime.parse(report.getTimeStamp(), REPORT_TS_FORMATTER);
+    RadioReportEvent event =
+        new RadioReportEvent(
+            timeStamp,
+            eventType,
+            report.getReason(),
+            report.getReasonSubCode(),
+            report.getTimeIntoTrack(),
+            report.getPlaybackDelay());
+    radioReportStorageService.store(listenId, event);
 
     BmxReportResponseApiDto response = new BmxReportResponseApiDto();
     response.setNextReportIn(1800); // Report again in 30 minutes

@@ -4,19 +4,35 @@ import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.configureFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static io.restassured.RestAssured.given;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.*;
 
+import com.github.juliusd.ueberboeseapi.bmx.report.RadioReportEvent;
+import com.github.juliusd.ueberboeseapi.bmx.report.RadioReportStorageService;
+import com.github.juliusd.ueberboeseapi.bmx.report.RadioSessionReport;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.client.WireMock;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.Base64;
+import java.util.List;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 
 class BmxControllerTest extends TestBase {
 
+  @Autowired private RadioReportStorageService radioReportStorageService;
+
   private static WireMockServer wireMockServer;
+
+  @BeforeEach
+  void clearReports() {
+    radioReportStorageService.clearAll();
+  }
 
   @BeforeAll
   static void setupWireMock() {
@@ -41,11 +57,11 @@ class BmxControllerTest extends TestBase {
         .then()
         .statusCode(200)
         .contentType("application/json")
-        .body("bmx_services", hasSize(greaterThan(0)))
-        .body("bmx_services[0].id.name", notNullValue())
-        .body("bmx_services[0].baseUrl", notNullValue())
-        .body("bmx_services[0].assets.name", notNullValue())
-        .body("askAgainAfter", notNullValue())
+        .body("bmx_services", hasSize(4))
+        .body("bmx_services[0].id.name", equalTo("TUNEIN"))
+        .body("bmx_services[0].baseUrl", matchesPattern("http://localhost:\\d+/bmx/tunein"))
+        .body("bmx_services[0].assets.name", equalTo("TuneIn"))
+        .body("askAgainAfter", equalTo(1234567))
         .body("bmx_services.find { it.id.name == 'TUNEIN' }.id.value", equalTo(25))
         .body("bmx_services.find { it.id.name == 'TUNEIN' }.assets.name", equalTo("TuneIn"))
         .body("bmx_services.find { it.id.name == 'LOCAL_INTERNET_RADIO' }.id.value", equalTo(11))
@@ -64,10 +80,8 @@ class BmxControllerTest extends TestBase {
         .statusCode(200)
         .contentType("application/json")
         // Verify top-level structure
-        .body("_links", notNullValue())
-        .body("_links.bmx_services_availability", notNullValue())
         .body("_links.bmx_services_availability.href", equalTo("../servicesAvailability"))
-        .body("askAgainAfter", notNullValue())
+        .body("askAgainAfter", equalTo(1234567))
         .body("bmx_services", hasSize(4))
         // Verify TuneIn service (index 0)
         .body("bmx_services[0].id.name", equalTo("TUNEIN"))
@@ -76,20 +90,27 @@ class BmxControllerTest extends TestBase {
         .body("bmx_services[0].assets.name", equalTo("TuneIn"))
         .body("bmx_services[0].assets.color", equalTo("#000000"))
         .body("bmx_services[0].assets.description", containsString("TuneIn"))
-        .body("bmx_services[0].assets.icons.largeSvg", notNullValue())
-        .body("bmx_services[0].assets.icons.monochromePng", notNullValue())
-        .body("bmx_services[0].assets.icons.monochromeSvg", notNullValue())
-        .body("bmx_services[0].assets.icons.smallSvg", notNullValue())
-        .body("bmx_services[0].assets.icons.defaultAlbumArt", notNullValue())
+        .body(
+            "bmx_services[0].assets.icons.largeSvg",
+            matchesPattern("http://localhost:\\d+/icons/radio-logo-monochrome\\.svg"))
+        .body(
+            "bmx_services[0].assets.icons.monochromePng",
+            matchesPattern("http://localhost:\\d+/icons/radio-logo-monochrome-small\\.png"))
+        .body(
+            "bmx_services[0].assets.icons.monochromeSvg",
+            matchesPattern("http://localhost:\\d+/icons/radio-logo-monochrome\\.svg"))
+        .body(
+            "bmx_services[0].assets.icons.smallSvg",
+            matchesPattern("http://localhost:\\d+/icons/radio-logo-monochrome\\.svg"))
+        .body(
+            "bmx_services[0].assets.icons.defaultAlbumArt",
+            matchesPattern("http://localhost:\\d+/icons/radio-logo-monochrome-small\\.png"))
         .body("bmx_services[0].authenticationModel.anonymousAccount.autoCreate", equalTo(true))
         .body("bmx_services[0].authenticationModel.anonymousAccount.enabled", equalTo(true))
-        .body("bmx_services[0].baseUrl", containsString("/bmx/tunein"))
+        .body("bmx_services[0].baseUrl", matchesPattern("http://localhost:\\d+/bmx/tunein"))
         .body("bmx_services[0].streamTypes", hasItems("liveRadio", "onDemand"))
-        .body("bmx_services[0]._links.bmx_navigate", notNullValue())
         .body("bmx_services[0]._links.bmx_navigate.href", equalTo("/v1/navigate"))
-        .body("bmx_services[0]._links.bmx_token", notNullValue())
         .body("bmx_services[0]._links.bmx_token.href", equalTo("/v1/token"))
-        .body("bmx_services[0]._links.self", notNullValue())
         .body("bmx_services[0]._links.self.href", equalTo("/"))
         // Verify Custom Stations service (index 1)
         .body("bmx_services[1].id.name", equalTo("LOCAL_INTERNET_RADIO"))
@@ -100,11 +121,11 @@ class BmxControllerTest extends TestBase {
         .body("bmx_services[1].assets.description", equalTo("Custom radio stations with BMX."))
         .body("bmx_services[1].authenticationModel.anonymousAccount.autoCreate", equalTo(true))
         .body("bmx_services[1].authenticationModel.anonymousAccount.enabled", equalTo(true))
-        .body("bmx_services[1].baseUrl", containsString("/orion"))
-        .body("bmx_services[1].streamTypes", hasItem("liveRadio"))
-        .body("bmx_services[1]._links.bmx_token", notNullValue())
+        .body(
+            "bmx_services[1].baseUrl",
+            matchesPattern("http://localhost:\\d+/core02/svc-bmx-adapter-orion/prod/orion"))
+        .body("bmx_services[1].streamTypes", contains("liveRadio"))
         .body("bmx_services[1]._links.bmx_token.href", equalTo("/token"))
-        .body("bmx_services[1]._links.self", notNullValue())
         .body("bmx_services[1]._links.self.href", equalTo("/"))
         // Verify SiriusXM service (index 2)
         .body("bmx_services[2].id.name", equalTo("SIRIUSXM_EVEREST"))
@@ -112,19 +133,17 @@ class BmxControllerTest extends TestBase {
         .body("bmx_services[2].askAdapter", equalTo(false))
         .body("bmx_services[2].assets.name", equalTo("SiriusXM"))
         .body("bmx_services[2].assets.color", equalTo("#004b85"))
-        .body("bmx_services[2].assets.shortDescription", notNullValue())
+        .body("bmx_services[2].assets.shortDescription", containsString("Over 200 channels"))
         .body("bmx_services[2].authenticationModel.loginPageProvider", equalTo("BOSE"))
-        .body("bmx_services[2].signupUrl", containsString("streaming.siriusxm.com"))
+        .body(
+            "bmx_services[2].signupUrl",
+            equalTo(
+                "https://streaming.siriusxm.com/?/flepz=true&campaign=bose30#_frmAccountLookup"))
         .body("bmx_services[2].streamTypes", hasItems("liveRadio", "onDemand"))
-        .body("bmx_services[2]._links.bmx_availability", notNullValue())
         .body("bmx_services[2]._links.bmx_availability.href", equalTo("/availability"))
-        .body("bmx_services[2]._links.bmx_logout", notNullValue())
         .body("bmx_services[2]._links.bmx_logout.href", equalTo("/logout"))
-        .body("bmx_services[2]._links.bmx_navigate", notNullValue())
         .body("bmx_services[2]._links.bmx_navigate.href", equalTo("/navigate/"))
-        .body("bmx_services[2]._links.bmx_token", notNullValue())
         .body("bmx_services[2]._links.bmx_token.href", equalTo("/token"))
-        .body("bmx_services[2]._links.self", notNullValue())
         .body("bmx_services[2]._links.self.href", equalTo("/"))
         // Verify Radioplayer service (index 3)
         .body("bmx_services[3].id.name", equalTo("RADIOPLAYER"))
@@ -136,15 +155,11 @@ class BmxControllerTest extends TestBase {
         .body("bmx_services[3].authenticationModel.anonymousAccount.enabled", equalTo(true))
         .body("bmx_services[3].baseUrl", equalTo("https://boserp.radioapi.io"))
         .body("bmx_services[3].streamTypes", hasItems("liveRadio", "onDemand"))
-        .body("bmx_services[3]._links.bmx_availability", notNullValue())
         .body("bmx_services[3]._links.bmx_availability.href", equalTo("/availability"))
-        .body("bmx_services[3]._links.bmx_navigate", notNullValue())
         .body("bmx_services[3]._links.bmx_navigate.href", equalTo("/navigate"))
-        .body("bmx_services[3]._links.bmx_token", notNullValue())
         .body(
             "bmx_services[3]._links.bmx_token.href",
-            containsString("/soundtouch-msp-token-proxy/RADIOPLAYER/token"))
-        .body("bmx_services[3]._links.self", notNullValue())
+            matchesPattern("http://localhost:\\d+/soundtouch-msp-token-proxy/RADIOPLAYER/token"))
         .body("bmx_services[3]._links.self.href", equalTo("/"));
   }
 
@@ -301,7 +316,7 @@ class BmxControllerTest extends TestBase {
     given()
         .auth()
         .preemptive()
-        .basic("admin", "change_me!")
+        .basic("admin", "test-password-123")
         .contentType("application/json")
         .queryParam("stream_id", "test123")
         .queryParam("guide_id", "s80044")
@@ -330,7 +345,7 @@ class BmxControllerTest extends TestBase {
     given()
         .auth()
         .preemptive()
-        .basic("admin", "change_me!")
+        .basic("admin", "test-password-123")
         .contentType("application/json")
         .queryParam("stream_id", "test123")
         .queryParam("guide_id", "s80044")
@@ -360,7 +375,7 @@ class BmxControllerTest extends TestBase {
     given()
         .auth()
         .preemptive()
-        .basic("admin", "change_me!")
+        .basic("admin", "test-password-123")
         .contentType("application/json")
         .queryParam("stream_id", "e3342")
         .queryParam("guide_id", "s288368")
@@ -382,6 +397,281 @@ class BmxControllerTest extends TestBase {
         .statusCode(200)
         .contentType("application/json")
         .body("nextReportIn", notNullValue());
+  }
+
+  @Test
+  void reportTuneInAnalytics_shouldStoreReport() {
+    radioReportStorageService.startSession(
+        "1778563508680", "s80044", "Radio TEDDY", null, OffsetDateTime.now(ZoneOffset.UTC));
+
+    given()
+        .auth()
+        .preemptive()
+        .basic("admin", "test-password-123")
+        .contentType("application/json")
+        .queryParam("stream_id", "e3342")
+        .queryParam("guide_id", "s80044")
+        .queryParam("listen_id", "1778563508680")
+        .queryParam("stream_type", "liveRadio")
+        .body(
+            """
+            {
+              "timeStamp": "2026-05-13T09:01:19+0000",
+              "eventType": "START",
+              "reason": "USER_SELECT_PLAYABLE",
+              "timeIntoTrack": 0,
+              "playbackDelay": 3324
+            }
+            """)
+        .when()
+        .post("/bmx/tunein/v1/report")
+        .then()
+        .statusCode(200);
+
+    List<RadioSessionReport> stored = radioReportStorageService.getSessionReports();
+    assertThat(stored).hasSize(1);
+    List<RadioReportEvent> session = stored.getFirst().events();
+    assertThat(session).hasSize(1);
+    RadioReportEvent report = session.getFirst();
+    assertThat(report.timeStamp())
+        .isEqualTo(OffsetDateTime.of(2026, 5, 13, 9, 1, 19, 0, ZoneOffset.UTC));
+    assertThat(report.eventType()).isEqualTo(RadioReportEvent.EventType.START);
+    assertThat(report.reason()).isEqualTo("USER_SELECT_PLAYABLE");
+    assertThat(report.timeIntoTrack()).isEqualTo(0);
+    assertThat(report.playbackDelay()).isEqualTo(3324);
+  }
+
+  @Test
+  void reportTuneInAnalytics_shouldStoreMultipleReportsPerSession() {
+    radioReportStorageService.startSession(
+        "1778785642097", "s80044", "Radio TEDDY", null, OffsetDateTime.now(ZoneOffset.UTC));
+
+    given()
+        .auth()
+        .preemptive()
+        .basic("admin", "test-password-123")
+        .contentType("application/json")
+        .queryParam("stream_id", "e3342")
+        .queryParam("guide_id", "s80044")
+        .queryParam("listen_id", "1778785642097")
+        .queryParam("stream_type", "liveRadio")
+        .body(
+            """
+            {
+              "timeStamp": "2026-05-14T19:07:24+0000",
+              "eventType": "START",
+              "reason": "USER_SELECT_PLAYABLE",
+              "timeIntoTrack": 0,
+              "playbackDelay": 3324
+            }
+            """)
+        .when()
+        .post("/bmx/tunein/v1/report")
+        .then()
+        .statusCode(200);
+
+    given()
+        .auth()
+        .preemptive()
+        .basic("admin", "test-password-123")
+        .contentType("application/json")
+        .queryParam("stream_id", "e3342")
+        .queryParam("guide_id", "s80044")
+        .queryParam("listen_id", "1778785642097")
+        .queryParam("stream_type", "liveRadio")
+        .body(
+            """
+            {
+              "timeStamp": "2026-05-14T19:07:26+0000",
+              "eventType": "STOP",
+              "reason": "USER_STOP",
+              "timeIntoTrack": 2,
+              "playbackDelay": 0
+            }
+            """)
+        .when()
+        .post("/bmx/tunein/v1/report")
+        .then()
+        .statusCode(200);
+
+    List<RadioSessionReport> stored = radioReportStorageService.getSessionReports();
+    assertThat(stored).hasSize(1);
+    List<RadioReportEvent> session = stored.getFirst().events();
+    assertThat(session).hasSize(2);
+    assertThat(session.get(0).eventType()).isEqualTo(RadioReportEvent.EventType.START);
+    assertThat(session.get(1).eventType()).isEqualTo(RadioReportEvent.EventType.STOP);
+  }
+
+  @Test
+  void getRadioReports_shouldReturnStoredReportsGroupedByListenId() {
+    radioReportStorageService.startSession(
+        "1778785642097", "s80044", "Radio TEDDY", null, OffsetDateTime.now(ZoneOffset.UTC));
+
+    given()
+        .auth()
+        .preemptive()
+        .basic("admin", "test-password-123")
+        .contentType("application/json")
+        .queryParam("stream_id", "e3342")
+        .queryParam("guide_id", "s80044")
+        .queryParam("listen_id", "1778785642097")
+        .queryParam("stream_type", "liveRadio")
+        .body(
+            """
+            {"timeStamp":"2026-05-14T19:07:24+0000","eventType":"START","reason":"USER_SELECT_PLAYABLE","timeIntoTrack":0,"playbackDelay":3324}
+            """)
+        .when()
+        .post("/bmx/tunein/v1/report")
+        .then()
+        .statusCode(200);
+
+    given()
+        .auth()
+        .preemptive()
+        .basic("admin", "test-password-123")
+        .contentType("application/json")
+        .queryParam("stream_id", "e3342")
+        .queryParam("guide_id", "s80044")
+        .queryParam("listen_id", "1778785642097")
+        .queryParam("stream_type", "liveRadio")
+        .body(
+            """
+            {"timeStamp":"2026-05-14T19:07:26+0000","eventType":"STOP","reason":"USER_STOP","timeIntoTrack":2,"playbackDelay":0}
+            """)
+        .when()
+        .post("/bmx/tunein/v1/report")
+        .then()
+        .statusCode(200);
+
+    given()
+        .auth()
+        .preemptive()
+        .basic("admin", "test-password-123")
+        .when()
+        .get("/mgmt/radio-reports")
+        .then()
+        .statusCode(200)
+        .body("sessions", hasSize(1))
+        .body("sessions[0].listenId", equalTo("1778785642097"))
+        .body("sessions[0].events", hasSize(2))
+        .body("sessions[0].events[0].eventType", equalTo("START"))
+        .body("sessions[0].events[0].reason", equalTo("USER_SELECT_PLAYABLE"))
+        .body("sessions[0].events[1].eventType", equalTo("STOP"))
+        .body("sessions[0].events[1].reason", equalTo("USER_STOP"));
+  }
+
+  @Test
+  void getRadioReports_shouldIncludeStationMetadataWhenSessionWasStarted() {
+    wireMockServer.stubFor(
+        WireMock.get(urlEqualTo("/describe.ashx?id=s80044"))
+            .willReturn(
+                aResponse()
+                    .withStatus(200)
+                    .withBody(
+                        """
+                        <?xml version="1.0" encoding="UTF-8"?>
+                        <opml version="1"><head><status>200</status></head>
+                          <body><outline type="object" text="Radio TEDDY">
+                            <station>
+                              <name>Radio TEDDY</name>
+                              <logo>https://cdn-radiotime-logos.tunein.com/s80044q.png</logo>
+                            </station>
+                          </outline></body>
+                        </opml>""")));
+    wireMockServer.stubFor(
+        WireMock.get(urlEqualTo("/Tune.ashx?id=s80044"))
+            .willReturn(aResponse().withStatus(200).withBody("https://stream.example.com/radio1")));
+
+    OffsetDateTime before = OffsetDateTime.now(ZoneOffset.UTC);
+    String reportingHref =
+        given()
+            .contentType("application/json")
+            .when()
+            .get("/bmx/tunein/v1/playback/station/s80044")
+            .then()
+            .statusCode(200)
+            .extract()
+            .jsonPath()
+            .getString("_links.bmx_reporting.href");
+    OffsetDateTime after = OffsetDateTime.now(ZoneOffset.UTC);
+
+    given()
+        .auth()
+        .preemptive()
+        .basic("admin", "test-password-123")
+        .contentType("application/json")
+        .body(
+            """
+            {"timeStamp":"2026-05-14T19:07:24+0000","eventType":"START","reason":"USER_SELECT_PLAYABLE","timeIntoTrack":0,"playbackDelay":3324}
+            """)
+        .when()
+        .post("/bmx/tunein" + reportingHref)
+        .then()
+        .statusCode(200);
+
+    given()
+        .auth()
+        .preemptive()
+        .basic("admin", "test-password-123")
+        .when()
+        .get("/mgmt/radio-reports")
+        .then()
+        .statusCode(200)
+        .body("sessions", hasSize(1))
+        .body("sessions[0].stationId", equalTo("s80044"))
+        .body("sessions[0].stationName", equalTo("Radio TEDDY"))
+        .body("sessions[0].logoUrl", equalTo("https://cdn-radiotime-logos.tunein.com/s80044q.png"))
+        .body("sessions[0].startedAt", notNullValue())
+        .body("sessions[0].events", hasSize(1))
+        .body("sessions[0].events[0].eventType", equalTo("START"))
+        .body("sessions[0].events[0].timeStamp", equalTo("2026-05-14T19:07:24Z"));
+
+    OffsetDateTime startedAt =
+        radioReportStorageService.getSessionReports().getFirst().session().startedAt();
+    assertThat(startedAt).isAfterOrEqualTo(before).isBeforeOrEqualTo(after);
+  }
+
+  @Test
+  void getRadioReports_shouldShowSessionWithNoEventsWhenPlaybackStartedButNoReportReceived() {
+    wireMockServer.stubFor(
+        WireMock.get(urlEqualTo("/describe.ashx?id=s80044"))
+            .willReturn(
+                aResponse()
+                    .withStatus(200)
+                    .withBody(
+                        """
+                        <?xml version="1.0" encoding="UTF-8"?>
+                        <opml version="1"><head><status>200</status></head>
+                          <body><outline type="object" text="Radio TEDDY">
+                            <station>
+                              <name>Radio TEDDY</name>
+                              <logo>https://cdn-radiotime-logos.tunein.com/s80044q.png</logo>
+                            </station>
+                          </outline></body>
+                        </opml>""")));
+    wireMockServer.stubFor(
+        WireMock.get(urlEqualTo("/Tune.ashx?id=s80044"))
+            .willReturn(aResponse().withStatus(200).withBody("https://stream.example.com/radio1")));
+
+    given()
+        .contentType("application/json")
+        .when()
+        .get("/bmx/tunein/v1/playback/station/s80044")
+        .then()
+        .statusCode(200);
+
+    given()
+        .auth()
+        .preemptive()
+        .basic("admin", "test-password-123")
+        .when()
+        .get("/mgmt/radio-reports")
+        .then()
+        .statusCode(200)
+        .body("sessions", hasSize(1))
+        .body("sessions[0].stationId", equalTo("s80044"))
+        .body("sessions[0].stationName", equalTo("Radio TEDDY"))
+        .body("sessions[0].events", hasSize(0));
   }
 
   @Test

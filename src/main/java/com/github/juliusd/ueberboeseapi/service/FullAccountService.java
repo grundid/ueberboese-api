@@ -38,17 +38,16 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 
-/**
- * Service for managing full account data operations. Handles caching, proxy forwarding, and XML
- * parsing for account data requests.
- */
 @Service
 @Slf4j
 @RequiredArgsConstructor
 public class FullAccountService {
+
+  private static final String SPOTIFY_PROVIDER_ID = String.valueOf(SourceProvider.SPOTIFY.getId());
 
   private final AccountDataService accountDataService;
   private final ProxyService proxyService;
@@ -60,52 +59,65 @@ public class FullAccountService {
   private final PresetMapper presetMapper;
   private final DeviceRepository deviceRepository;
 
-  /**
-   * Retrieves full account data for the given account ID. First checks the cache, and if not found,
-   * forwards the request to the proxy service.
-   *
-   * @param accountId The account ID to retrieve data for
-   * @param request The HTTP servlet request (needed for proxy forwarding)
-   * @return Optional containing the account data if successful, empty otherwise
-   */
+  // Inject flag directly to control standalone behavior natively
+  @Value("${proxy.enabled:true}")
+  private boolean isProxyEnabled;
+
+  @Value("${debug.isolate.matching.ip:false}")
+  private boolean isolateMatchingIp;
+
   public Optional<FullAccountResponseApiDto> getFullAccount(
       String accountId, HttpServletRequest request) {
     log.info("Getting full account data for accountId: {}", accountId);
 
-    // Check if cached data exists
+    // 1. Determine client IP address
+    String clientIp = request.getHeader("X-Forwarded-For");
+    if (clientIp == null || clientIp.isEmpty() || "unknown".equalsIgnoreCase(clientIp)) {
+      clientIp = request.getRemoteAddr();
+    }
+    if (clientIp != null && clientIp.contains(",")) {
+      clientIp = clientIp.split(",")[0].trim();
+    }
+
+    log.info("Processing full account for accountId: {} linked to IP: {}", accountId, clientIp);
+
+    // 2. Check if cached data exists
     if (accountDataService.hasAccountData(accountId)) {
       try {
         FullAccountResponseApiDto response = accountDataService.loadFullAccountData(accountId);
         log.info("Successfully loaded account data from cache for accountId: {}", accountId);
-        injectDevicesFromDatabase(response, accountId);
-        injectRecentsFromDatabase(response, accountId);
-        injectPresetsFromDatabase(response, accountId);
-        patch(response);
+
+        processAndInjectData(response, accountId, clientIp);
         return Optional.of(response);
       } catch (IOException e) {
         log.error(
             "Failed to load account data from cache for accountId: {}, error: {}",
             accountId,
             e.getMessage());
-        return Optional.empty();
       }
     }
 
-    // Cache miss - forward request to proxy
+    // 3. Short-circuit directly to minimal account if proxy forwarding is explicitly disabled
+    if (!isProxyEnabled) {
+      log.info(
+          "Cache miss for accountId: {} and proxy is disabled. Falling back straight to minimal account.",
+          accountId);
+      var minimal = buildMinimalAccount(accountId);
+      processAndInjectData(minimal, accountId, clientIp);
+      return Optional.of(minimal);
+    }
+
+    // 4. Cache miss - forward request to proxy
     log.info("Cache miss for accountId: {}, forwarding request to proxy", accountId);
     ResponseEntity<byte[]> proxyResponse = proxyService.forwardRequest(request, null);
 
     // Check if proxy response is successful
-    if (!proxyResponse.getStatusCode().is2xxSuccessful() || proxyResponse.getBody() == null) {
-      log.warn(
-          "Proxy request failed for accountId: {}, status: {}, returning minimal account",
-          accountId,
-          proxyResponse.getStatusCode());
+    if (proxyResponse == null
+        || !proxyResponse.getStatusCode().is2xxSuccessful()
+        || proxyResponse.getBody() == null) {
+      log.warn("Proxy request failed for accountId: {}, returning minimal account", accountId);
       var minimal = buildMinimalAccount(accountId);
-      injectDevicesFromDatabase(minimal, accountId);
-      injectRecentsFromDatabase(minimal, accountId);
-      injectPresetsFromDatabase(minimal, accountId);
-      patch(minimal);
+      processAndInjectData(minimal, accountId, clientIp);
       return Optional.of(minimal);
     }
 
@@ -115,24 +127,17 @@ public class FullAccountService {
       FullAccountResponseApiDto parsedResponse =
           xmlMapper.readValue(xmlContent, FullAccountResponseApiDto.class);
 
-      // Cache the response for future use
       try {
         accountDataService.saveFullAccountDataRaw(accountId, xmlContent);
         log.info("Successfully cached account data for accountId: {}", accountId);
       } catch (Exception saveException) {
         log.error(
-            "Failed to cache account data for accountId: {}, continuing with response. Error: {}",
+            "Failed to cache account data for accountId: {}, continuing. Error: {}",
             accountId,
             saveException.getMessage());
       }
 
-      // Inject database devices, recents and presets before patching
-      injectDevicesFromDatabase(parsedResponse, accountId);
-      injectRecentsFromDatabase(parsedResponse, accountId);
-      injectPresetsFromDatabase(parsedResponse, accountId);
-      // Apply Spotify patches
-      patch(parsedResponse);
-
+      processAndInjectData(parsedResponse, accountId, clientIp);
       return Optional.of(parsedResponse);
     } catch (Exception parseException) {
       log.error(
@@ -140,6 +145,101 @@ public class FullAccountService {
           accountId,
           parseException.getMessage());
       return Optional.empty();
+    }
+  }
+
+  /**
+   * Helper method to perform all database injections, Spotify patches, and IP-sorting/isolation.
+   */
+  private void processAndInjectData(
+      FullAccountResponseApiDto response, String accountId, String clientIp) {
+    injectDevicesFromDatabase(response, accountId);
+    injectSpotifySources(response);
+    injectRecentsFromDatabase(response, accountId);
+    injectPresetsFromDatabase(response, accountId);
+    patch(response);
+
+    // If the debug flag is enabled, isolate the list to a single matching device.
+    // Otherwise, fallback to the original behavior of prioritizing the active device to the front.
+    if (isolateMatchingIp) {
+      isolateDeviceByIp(response, clientIp);
+    } else {
+      prioritizeDeviceByIp(response, clientIp);
+    }
+  }
+
+  /**
+   * TEMPORARY DEBUG METHOD: Removes all devices from the XML payload EXCEPT the one matching the
+   * caller's IP.
+   */
+  private void isolateDeviceByIp(FullAccountResponseApiDto response, String clientIp) {
+    if (response.getDevices() == null
+        || response.getDevices().getDevice() == null
+        || response.getDevices().getDevice().isEmpty()) {
+      return;
+    }
+
+    List<DeviceApiDto> devices = response.getDevices().getDevice();
+    DeviceApiDto matchingDevice = null;
+
+    // Search for the device that initiated the request
+    for (DeviceApiDto device : devices) {
+      if (clientIp != null && clientIp.equals(device.getIpaddress())) {
+        matchingDevice = device;
+        break;
+      }
+    }
+
+    if (matchingDevice != null) {
+      log.info(
+          "Found matching device {} for IP: {}. Removing all other devices from XML.",
+          matchingDevice.getDeviceid(),
+          clientIp);
+
+      // Clear the container list entirely and retain only the matching device object
+      devices.clear();
+      devices.add(matchingDevice);
+    } else {
+      log.warn(
+          "No registered device matches client IP: {}. Leaving XML list intact ({}) to prevent blank response.",
+          clientIp,
+          devices.size());
+    }
+  }
+
+  /**
+   * Sorts the device container list so the device matching the active client IP is sorted to index
+   * 0.
+   */
+  private void prioritizeDeviceByIp(FullAccountResponseApiDto response, String clientIp) {
+    if (response.getDevices() == null
+        || response.getDevices().getDevice() == null
+        || response.getDevices().getDevice().isEmpty()) {
+      return;
+    }
+
+    List<DeviceApiDto> devices = response.getDevices().getDevice();
+    DeviceApiDto matchingDevice = null;
+
+    for (DeviceApiDto device : devices) {
+      if (clientIp != null && clientIp.equals(device.getIpaddress())) {
+        matchingDevice = device;
+        break;
+      }
+    }
+
+    if (matchingDevice != null) {
+      log.info(
+          "Prioritizing device {} (IP: {}) to the front of the XML list.",
+          matchingDevice.getDeviceid(),
+          clientIp);
+
+      devices.remove(matchingDevice);
+      devices.add(0, matchingDevice);
+    } else {
+      log.debug(
+          "No registered device matches the calling client IP: {}. Leaving XML order unchanged.",
+          clientIp);
     }
   }
 
@@ -231,6 +331,9 @@ public class FullAccountService {
 
   private void injectPresetsFromDatabase(FullAccountResponseApiDto response, String accountId) {
     if (response.getDevices() == null || response.getDevices().getDevice() == null) {
+      log.warn(
+          "Aborting preset injection: devices container or device list is NULL for accountId: {}",
+          accountId);
       return;
     }
 
@@ -280,18 +383,23 @@ public class FullAccountService {
     log.info("Injected presets from database into full account for accountId: {}", accountId);
   }
 
+  private void injectSpotifySources(FullAccountResponseApiDto response) {
+    if (response.getSources() == null) {
+      response.setSources(new SourcesContainerApiDto());
+    }
+    List<SpotifyAccount> spotifyAccounts = spotifyAccountService.listAllAccounts();
+    addMissingSpotifySources(response, spotifyAccounts);
+  }
+
   private void patch(FullAccountResponseApiDto response) {
-    // Get all stored Spotify accounts
     List<SpotifyAccount> spotifyAccounts = spotifyAccountService.listAllAccounts();
 
-    // Create a map for efficient lookup: spotifyUserId -> SpotifyAccount
     Map<String, SpotifyAccount> userIdToAccount =
         spotifyAccounts.stream()
             .collect(Collectors.toMap(SpotifyAccount::spotifyUserId, account -> account));
 
     int patchedCount = 0;
 
-    // Patch top-level sources
     if (response.getSources() != null && response.getSources().getSource() != null) {
       for (SourceApiDto source : response.getSources().getSource()) {
         if (patchSource(source, userIdToAccount)) {
@@ -300,10 +408,8 @@ public class FullAccountService {
       }
     }
 
-    // Patch nested sources in device presets and recents
     if (response.getDevices() != null && response.getDevices().getDevice() != null) {
       for (var device : response.getDevices().getDevice()) {
-        // Patch preset sources
         if (device.getPresets() != null && device.getPresets().getPreset() != null) {
           for (var preset : device.getPresets().getPreset()) {
             if (preset.getSource() != null && patchSource(preset.getSource(), userIdToAccount)) {
@@ -312,7 +418,6 @@ public class FullAccountService {
           }
         }
 
-        // Patch recent sources
         if (device.getRecents() != null && device.getRecents().getRecent() != null) {
           for (var recent : device.getRecents().getRecent()) {
             if (recent.getSource() != null && patchSource(recent.getSource(), userIdToAccount)) {
@@ -325,6 +430,38 @@ public class FullAccountService {
 
     if (patchedCount > 0) {
       log.info("Patched {} Spotify sources with updated credentials and timestamps", patchedCount);
+    }
+  }
+
+  private void addMissingSpotifySources(
+      FullAccountResponseApiDto response, List<SpotifyAccount> spotifyAccounts) {
+    Set<String> existingSpotifyUsernames =
+        response.getSources().getSource() != null
+            ? response.getSources().getSource().stream()
+                .filter(s -> SPOTIFY_PROVIDER_ID.equals(s.getSourceproviderid()))
+                .map(SourceApiDto::getUsername)
+                .filter(Objects::nonNull)
+                .collect(toUnmodifiableSet())
+            : Set.of();
+
+    int nextId = 10;
+    for (SpotifyAccount account : spotifyAccounts) {
+      if (existingSpotifyUsernames.contains(account.spotifyUserId())) {
+        continue;
+      }
+      response
+          .getSources()
+          .addSourceItem(
+              new SourceApiDto()
+                  .id(String.valueOf(nextId++))
+                  .type("Audio")
+                  .sourceproviderid(SPOTIFY_PROVIDER_ID)
+                  .username(account.spotifyUserId())
+                  .sourcename(account.displayName())
+                  .createdOn(account.createdAt())
+                  .updatedOn(account.updatedAt())
+                  .credential(new CredentialApiDto("token", account.refreshToken())));
+      log.info("Added Spotify source for user: {}", account.spotifyUserId());
     }
   }
 
@@ -342,8 +479,8 @@ public class FullAccountService {
             .type("Audio")
             .createdOn(OffsetDateTime.parse("2018-08-11T08:55:41+00:00"))
             .updatedOn(OffsetDateTime.parse("2019-07-20T17:48:31+00:00"))
-            .sourceproviderid(SourceProvider.TUNEIN.getId() + "")
-            .credential(new CredentialApiDto("token", "eyJ...")));
+            .sourceproviderid(String.valueOf(SourceProvider.TUNEIN.getId()))
+            .credential(new CredentialApiDto("token", "eyJduTune=")));
     response.setSources(sources);
     return response;
   }
@@ -356,8 +493,7 @@ public class FullAccountService {
    * @return true if the source was patched, false otherwise
    */
   private boolean patchSource(SourceApiDto source, Map<String, SpotifyAccount> userIdToAccount) {
-    // Check if this is a Spotify source (sourceproviderid == "15")
-    if (!"15".equals(source.getSourceproviderid())) {
+    if (!SPOTIFY_PROVIDER_ID.equals(source.getSourceproviderid())) {
       return false;
     }
 
